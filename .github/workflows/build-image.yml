@@ -1,0 +1,247 @@
+name: Build Ryno ERP image (core / full + optional apps)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "core = frappe+erpnext+hrms | full = core + telephony + crm + whatsapp"
+        type: choice
+        options: [core, full]
+        default: core
+      with_helpdesk:
+        description: "Add Helpdesk (also adds telephony)"
+        type: boolean
+        default: false
+      with_payments:
+        description: "Add Payments"
+        type: boolean
+        default: false
+      with_insights:
+        description: "Add Insights"
+        type: boolean
+        default: false
+      with_builder:
+        description: "Add Builder"
+        type: boolean
+        default: false
+      frappe_branch:
+        description: "Frappe framework branch"
+        required: true
+        default: "version-16"
+      erpnext_branch:
+        description: "ERPNext branch"
+        required: true
+        default: "version-16"
+      hrms_branch:
+        description: "HRMS branch"
+        required: true
+        default: "version-16"
+      crm_branch:
+        description: "CRM branch"
+        required: true
+        default: "main"
+      telephony_branch:
+        description: "Telephony branch"
+        required: true
+        default: "develop"
+      whatsapp_branch:
+        description: "WhatsApp branch"
+        required: true
+        default: "develop"
+      helpdesk_branch:
+        description: "Helpdesk branch"
+        required: true
+        default: "main"
+      payments_branch:
+        description: "Payments branch (the check fails fast if it does not exist)"
+        required: true
+        default: "version-16"
+      insights_branch:
+        description: "Insights branch"
+        required: true
+        default: "version-3"
+      builder_branch:
+        description: "Builder branch"
+        required: true
+        default: "develop"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      VARIANT: ${{ inputs.variant }}
+
+    steps:
+      - name: Free up disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Check out frappe_docker
+        uses: actions/checkout@v4
+        with:
+          repository: frappe/frappe_docker
+          ref: main
+
+      - name: Plan the build (check branches, write apps.json)
+        id: plan
+        env:
+          WITH_HELPDESK: ${{ inputs.with_helpdesk }}
+          WITH_PAYMENTS: ${{ inputs.with_payments }}
+          WITH_INSIGHTS: ${{ inputs.with_insights }}
+          WITH_BUILDER: ${{ inputs.with_builder }}
+          FRAPPE_BRANCH: ${{ inputs.frappe_branch }}
+          ERPNEXT_BRANCH: ${{ inputs.erpnext_branch }}
+          HRMS_BRANCH: ${{ inputs.hrms_branch }}
+          CRM_BRANCH: ${{ inputs.crm_branch }}
+          TELEPHONY_BRANCH: ${{ inputs.telephony_branch }}
+          WHATSAPP_BRANCH: ${{ inputs.whatsapp_branch }}
+          HELPDESK_BRANCH: ${{ inputs.helpdesk_branch }}
+          PAYMENTS_BRANCH: ${{ inputs.payments_branch }}
+          INSIGHTS_BRANCH: ${{ inputs.insights_branch }}
+          BUILDER_BRANCH: ${{ inputs.builder_branch }}
+        run: |
+          set -euo pipefail
+
+          check_branch() {  # repo-name branch
+            url="https://github.com/frappe/$1"
+            if ! git ls-remote --exit-code --heads "$url" "$2" >/dev/null 2>&1; then
+              echo "ERROR: branch '$2' does not exist in $url. Branches that do exist:"
+              git ls-remote --heads "$url" | sed 's#.*refs/heads/##' | head -40
+              exit 1
+            fi
+          }
+
+          echo '[]' > apps.json
+          printf 'frappe\n' > expected_apps.txt
+          SUFFIX=""
+
+          add_app() {  # repo-name branch
+            if grep -qx "$1" expected_apps.txt; then return 0; fi
+            check_branch "$1" "$2"
+            jq --arg u "https://github.com/frappe/$1" --arg b "$2" '. + [{url:$u, branch:$b}]' apps.json > apps.tmp
+            mv apps.tmp apps.json
+            echo "$1" >> expected_apps.txt
+            echo "added $1 ($2)"
+          }
+
+          check_branch frappe "$FRAPPE_BRANCH"
+          add_app erpnext "$ERPNEXT_BRANCH"
+          add_app hrms "$HRMS_BRANCH"
+
+          if [ "$VARIANT" = "full" ]; then
+            add_app telephony "$TELEPHONY_BRANCH"
+            add_app crm "$CRM_BRANCH"
+            add_app whatsapp "$WHATSAPP_BRANCH"
+          fi
+          if [ "$WITH_HELPDESK" = "true" ]; then
+            add_app telephony "$TELEPHONY_BRANCH"
+            add_app helpdesk "$HELPDESK_BRANCH"
+            SUFFIX="${SUFFIX}.helpdesk"
+          fi
+          if [ "$WITH_PAYMENTS" = "true" ]; then
+            add_app payments "$PAYMENTS_BRANCH"
+            SUFFIX="${SUFFIX}.payments"
+          fi
+          if [ "$WITH_INSIGHTS" = "true" ]; then
+            add_app insights "$INSIGHTS_BRANCH"
+            SUFFIX="${SUFFIX}.insights"
+          fi
+          if [ "$WITH_BUILDER" = "true" ]; then
+            add_app builder "$BUILDER_BRANCH"
+            SUFFIX="${SUFFIX}.builder"
+          fi
+
+          echo "---- apps.json ----"; cat apps.json
+          echo "---- expected apps ----"; cat expected_apps.txt
+          echo "b64=$(base64 -w 0 apps.json)" >> "$GITHUB_OUTPUT"
+          echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "apps=$(paste -sd, expected_apps.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Detect how the Containerfile receives apps.json
+        id: detect
+        run: |
+          echo "---- every line in the Containerfile that mentions apps ----"
+          grep -n -i "apps_json\|apps.json\|type=secret" images/custom/Containerfile || echo "(no matches)"
+          SECRET_ID=$(grep -oP 'type=secret,id=\K[A-Za-z0-9_]+' images/custom/Containerfile | head -1 || true)
+          if [ -z "$SECRET_ID" ]; then SECRET_ID="apps_json"; fi
+          echo "secret id to pass: $SECRET_ID"
+          echo "secret_id=$SECRET_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Lowercase the image name (GHCR requires lowercase)
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ryno-erp" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (not pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/custom/Containerfile
+          push: false
+          load: true
+          no-cache: true
+          secret-files: |
+            ${{ steps.detect.outputs.secret_id }}=./apps.json
+          build-args: |
+            FRAPPE_PATH=https://github.com/frappe/frappe
+            FRAPPE_BRANCH=${{ inputs.frappe_branch }}
+            APPS_JSON_BASE64=${{ steps.plan.outputs.b64 }}
+          tags: |
+            ryno-erp-build:local
+
+      - name: Verify every planned app is inside the image
+        run: |
+          docker run --rm --entrypoint ls ryno-erp-build:local /home/frappe/frappe-bench/apps | tee apps_in_image.txt
+          while read -r app; do
+            grep -qx "$app" apps_in_image.txt || { echo "ERROR: $app is missing from the image"; exit 1; }
+          done < expected_apps.txt
+          echo "All planned apps present."
+
+      - name: Read the ERPNext version from the image
+        id: ver
+        run: |
+          RAW=$(docker run --rm --entrypoint grep ryno-erp-build:local -m1 "__version__" /home/frappe/frappe-bench/apps/erpnext/erpnext/__init__.py || true)
+          echo "raw line: $RAW"
+          VER=$(echo "$RAW" | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)".*/\1/')
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            VER="build-${{ github.run_number }}"
+            echo "WARNING: could not read the ERPNext version, using $VER instead"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and push (only after verification passed)
+        run: |
+          TAG="${{ steps.ver.outputs.version }}.${VARIANT}${{ steps.plan.outputs.suffix }}"
+          docker tag ryno-erp-build:local "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:${TAG}"
+          if [ -z "${{ steps.plan.outputs.suffix }}" ]; then
+            docker tag ryno-erp-build:local "${IMAGE}:latest.${VARIANT}"
+            docker push "${IMAGE}:latest.${VARIANT}"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Image published and verified"
+            echo "Apps: ${{ steps.plan.outputs.apps }}"
+            echo ""
+            echo "Put these in the stack's .env:"
+            echo "\`CUSTOM_IMAGE=${IMAGE}\`"
+            echo "\`CUSTOM_TAG=${TAG}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
